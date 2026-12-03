@@ -6,6 +6,8 @@ Documento de referência do report **RLM** (página **Acumulados**): o que ele m
 > - **CUM Eaton** = acumulado **embarcado pela Eaton** (Oracle, CUM keys).
 > - **CUM Cliente** = acumulado **recebido pelo cliente**, informado por ele no schedule EDI.
 
+> **Estado documentado:** export do Power BI Service de **16/11/2026** (`powerbi/ATUAL`). Revisão da documentação: **03/12/2026**. Mudanças feitas no Service depois do export de 16/11 não estão refletidas aqui.
+
 ---
 
 ## 1. Objetivo do report
@@ -68,7 +70,7 @@ Uma conta pode ter **vários Ship Tos**, e cada um tem seu TP Location e suas CU
 
 ## 3. Fontes de dados (tabelas do modelo)
 
-Todas as tabelas vêm de **Dataflows** do Power BI, que são cópias de tabelas do Oracle EBS.
+Quase todas as tabelas vêm de **Dataflows** do Power BI, que são cópias de tabelas do Oracle EBS. As exceções são `DePara` e `Transito`, lidas de arquivos `.xlsx` no **SharePoint** (seção 3.2).
 
 | Tabela | Uso no report | Colunas principais |
 |---|---|---|
@@ -85,6 +87,35 @@ Todas as tabelas vêm de **Dataflows** do Power BI, que são cópias de tabelas 
 - Mantém só `SITE_USE_CODE = "SHIP_TO"`.
 - Fica **uma linha por site** (`CUST_ACCT_SITE_ID`). Se houver mais de uma, prioriza a ativa (`STATUS = A`).
 - `LOCATION` é renomeada para **Ship To**.
+
+### 3.2 Tabelas do SharePoint (`DePara` e `Transito`)
+
+| Tabela | Fonte | Colunas |
+|---|---|---|
+| `DePara` | `Campos/Acumulado/DePara.xlsx`, aba `Sheet1` (manual) | `oracle` (Cliente no Oracle), `site` (planta no arquivo de trânsito), `TP Location` |
+| `Transito` | `.xlsx` **mais recente** de `Campos/Acumulado/Base site/` (data = `ddmmaa` no nome; hora = sufixo `_HHmm`) | `Cliente`, `PN Cliente (Trânsito)`, `PO`, `Qtd Transito`, `Data Export`, `Data Planilha`, `Data Arquivo` |
+
+- `Transito` usa só linhas com `ASN Intransit Qty > 0`, converte `Unit Name` em Cliente pelo `DePara` e agrupa por Cliente + PN Cliente + PO.
+- A coluna do PN se chama `PN Cliente (Trânsito)` para não ser confundida com `RLM_SCHEDULE_LINES_ALL[PN Cliente]`.
+- Arquivos com nome fora do padrão `ddmmaa` (com sufixo opcional `_HHmm`) são ignorados. Entre arquivos do mesmo dia vence o maior nome (maior hora).
+- Datas da tabela:
+  - `Data Export`: data do nome do arquivo.
+  - `Data Arquivo`: data + hora do nome (`ddMMyy_HHmm`, horário de Brasília do e-mail). Sem sufixo, a hora fica 00:00.
+  - `Data Planilha`: maior `Record Timestamp` da planilha, **antes** de filtrar o trânsito, com ajuste de fuso de **+1h** (planilha em horário Central, Oracle em Eastern).
+- **Como o arquivo chega:** um fluxo do Power Automate lê o e-mail de `noreply-jdsn@JohnDeere.com` (assunto `JDSN Fulfill Report Attached`), salva o anexo em `Base site` como `ddMMyy_HHmm.xlsx` e dispara a atualização do dataset. Arquivos dessa pasta não devem ser abertos e salvos manualmente, porque isso cria uma nova versão com outro conteúdo.
+- Não há relacionamento entre `Transito`/`DePara` e o restante do modelo. As medidas **Trânsito** e **Delta** ligam as tabelas por `TREATAS` (seção 5.4).
+
+### 3.3 Dataflows e frequência de atualização
+
+| Dataflow | Atualização | Tabelas do modelo |
+|---|---|---|
+| **RLM_TXN** | 4h, 10h, 16h e 22h | `RLM_SCHEDULE_LINES_ALL`, `RLM_SCHEDULE_HEADERS_ALL` (**CUM Cliente**) |
+| **RLM_MST** | 1x por dia, meia-noite | `RLM_CUST_ITEM_CUM_KEYS_ALL` (**CUM Eaton**), `RLM_CUST_SHIPTO_TERMS_ALL` |
+| **AR_MST** | 1x por dia, meia-noite | `HZ_PARTIES`, `HZ_CUST_ACCOUNTS`, `HZ_CUST_ACCT_SITES_ALL`, `HZ_CUST_SITE_USES_ALL` |
+| (dataflow de itens) | a confirmar | `MTL_SYSTEM_ITEMS_B`, `MTL_CUSTOMER_ITEM_XREFS` |
+
+- O refresh do dataset **não** atualiza os dataflows: ele lê o que cada dataflow já tem. `Transito` e `DePara` são lidos direto do SharePoint a cada refresh do dataset.
+- Consequência: **CUM Eaton** pode ter até 1 dia de atraso, e **CUM Cliente** até 6h.
 
 ---
 
@@ -191,6 +222,65 @@ IF ( NOT ISBLANK ( [CUM Eaton] ) || NOT ISBLANK ( [CUM Cliente] ), 1 )
 
 ---
 
+### 5.4 Trânsito e Delta
+
+```DAX
+Trânsito =
+VAR _NoDePara = NOT ISEMPTY ( CALCULATETABLE ( DePara,
+    TREATAS ( VALUES ( HZ_PARTIES[Cliente] ), DePara[oracle] ),
+    TREATAS ( VALUES ( HZ_CUST_ACCT_SITES_ALL[TP Location] ), DePara[TP Location] ) ) )
+RETURN
+    IF ( _NoDePara,
+        CALCULATE ( SUM ( Transito[Qtd Transito] ),
+            TREATAS ( VALUES ( HZ_PARTIES[Cliente] ), Transito[Cliente] ),
+            TREATAS ( VALUES ( RLM_SCHEDULE_LINES_ALL[PN Cliente] ), Transito[PN Cliente (Trânsito)] ),
+            TREATAS ( VALUES ( RLM_CUST_ITEM_CUM_KEYS_ALL[PURCHASE_ORDER_NUMBER] ), Transito[PO] ) ) )
+
+Delta = CUM Cliente + Trânsito − CUM Eaton   -- código completo em dax/Delta.dax
+```
+
+- **Trânsito** é o material embarcado pela Eaton e ainda não recebido (ASN em trânsito), informado pelo arquivo do SharePoint.
+- **Delta** compara o acumulado do cliente, somado ao que está em trânsito, com o CUM Eaton. Perto de zero indica que a diferença é só trânsito.
+- As duas medidas ficam **em branco** se Cliente + TP Location da linha não estiverem no `DePara`. O Delta também fica em branco se `CUM Cliente` ou `CUM Eaton` estiver em branco.
+- Se não houver trânsito para a linha, o Delta usa 0.
+- **Atualização:** Trânsito e Delta só refletem o arquivo novo após a atualização do dataset (agendada às 8h ou disparada pelo fluxo do Power Automate quando o e-mail é salvo em `Base site`). Ver `docs/CONTEXTO.md`, seções 9 e 10.
+- **Risco de Delta falso:** `CUM Eaton` vem do RLM_MST (meia-noite) e o Trânsito pode ser atualizado durante o dia. Um embarque do dia já aparece no Trânsito e ainda não no CUM Eaton, o que gera diferença. O **Status Delta** (5.5) sinaliza esses casos.
+
+---
+
+### 5.5 Controle do Delta (datas e Status Delta)
+
+| Medida | O que mostra |
+|---|---|
+| `Data CUM Eaton` | `MAX` de `RLM_CUST_ITEM_CUM_KEYS_ALL[LAST_CUM_QTY_UPDATE_DATE]`: última alteração da quantidade acumulada da CUM key (substitui `LAST_UPDATE_DATE` na tabela) |
+| `Data Planilha Card` | Maior `Transito[Data Planilha]`, ignorando filtros (`ALL ( Transito )`) |
+| `Data Arquivo Card` | Maior `Transito[Data Arquivo]`, ignorando filtros. Usada no cartão da página, para mostrar qual arquivo está carregado |
+| `Status Delta` | **Atenção** se `Data CUM Eaton` > `Data Planilha Card`; **OK** caso contrário. Só calcula se o Delta e as duas datas existirem |
+
+- **Atenção:** o CUM Eaton mudou depois da planilha de trânsito, então o Delta pode estar errado.
+- **OK:** o CUM Eaton não mudou depois da planilha. Só vale até a última atualização do RLM_MST (meia-noite).
+- O ajuste de +1h no fuso (seção 3.2) foi definido pelo responsável **sem teste com embarque real**. Se o Status Delta parecer inconsistente no mesmo dia, revisar esse ajuste.
+
+### 5.6 Schedule Ref e Reference
+
+- **Schedule Ref:** `SCHEDULE_REFERENCE_NUM` do schedule usado pelo `CUM Cliente` na linha (mesma regra: Ship To e PO da CUM key, maior `HEADER_ID`). É medida, e não coluna, porque uma coluna no visual abriria uma linha por schedule.
+- **Reference:** texto pedido pelo usuário no formato `CUM EDI x, CUM Oracle y, Transit z, Ajust w` (Ajust = Delta). Só retorna valor onde `Exibir Linha = 1`; um texto constante faria o visual montar todas as combinações e travar. Está no modelo, mas **não está em nenhum visual** do export de 16/11.
+
+### 5.7 Página "Trânsito sem Acumulado"
+
+Lista os pedidos em trânsito da planilha que **não têm CUM key no Oracle** para o mesmo PN e PO (o Delta dessas linhas não existe na página Acumulados). A ligação com o Oracle é feita nas medidas, por PN Cliente e PO, ignorando os filtros da página (`REMOVEFILTERS`). Só os segmentadores **Cliente**, **PN Cliente (Trânsito)** e **PO** são respeitados.
+
+| Medida | Função |
+|---|---|
+| `Trânsito sem CUM Key` | Filtro do visual (= 1): trânsito existe e não há CUM key com o mesmo PN Cliente e PO |
+| `PN Eaton (Trânsito)` | PN Eaton correspondente ao PN Cliente do trânsito |
+| `CUM Cliente (Trânsito)` | Último schedule CUMULATIVE (maior `HEADER_ID`) do mesmo PN e PO |
+| `Schedule Ref (Trânsito)` | `SCHEDULE_REFERENCE_NUM` desse schedule |
+| `TP Location (Trânsito)` | TPs do `DePara` para o cliente; mais de um aparece como `88858 / 03131` |
+| `Reference (Trânsito)` | Texto `CUM EDI x, CUM Oracle -, Transit z, Ajust -` |
+
+---
+
 ## 6. O visual (página Acumulados)
 
 | Elemento | Campo |
@@ -199,14 +289,16 @@ IF ( NOT ISBLANK ( [CUM Eaton] ) || NOT ISBLANK ( [CUM Cliente] ), 1 )
 | Slicer PN Cliente | `RLM_SCHEDULE_LINES_ALL[PN Cliente]` |
 | Slicer TP Location | `HZ_CUST_ACCT_SITES_ALL[TP Location]` (TP do **Ship To**) |
 | Slicer ACCOUNT_NUMBER | `HZ_CUST_ACCOUNTS[ACCOUNT_NUMBER]` |
-| Slicer Ship To | `HZ_CUST_SITE_USES_ALL[Ship To]` |
-| Tabela | Cliente, Ship To, CUM Cliente, PN Cliente, CUM Eaton, TP Location, PN Eaton, PURCHASE_ORDER_NUMBER, LAST_UPDATE_DATE |
+| Cartão | `Data Arquivo Card` (data e hora do arquivo de trânsito carregado) |
+| Tabela | Cliente, Ship To, PN Cliente, CUM Cliente, PN Eaton, CUM Eaton, TP Location, PO (`PURCHASE_ORDER_NUMBER`), Trânsito, Delta, Schedule Ref, Data CUM Eaton, Status Delta |
 | Filtro do visual | **Exibir Linha = 1** |
 
 - **Uma linha = um Ship To + item + PO** (uma CUM key).
 - **PURCHASE_ORDER_NUMBER deve ficar no visual.** Sem ele, itens com mais de um PO no mesmo Ship To ficam misturados.
-- **LAST_UPDATE_DATE** = última atualização da CUM key no Oracle.
+- **Data CUM Eaton** = última alteração da quantidade da CUM key no Oracle (`LAST_CUM_QTY_UPDATE_DATE`).
+- O slicer de Ship To e a coluna `LAST_UPDATE_DATE` não estão mais na página (export de 16/11). O campo `Ship To` continua na tabela.
 - **Linha de Total:** mostra o `MAX` geral e **não tem significado de negócio**. Pode ser desligada.
+- **Segunda página:** *Trânsito sem Acumulado* (seção 5.7).
 
 ---
 
@@ -219,7 +311,9 @@ IF ( NOT ISBLANK ( [CUM Eaton] ) || NOT ISBLANK ( [CUM Cliente] ), 1 )
 | CUM Eaton < CUM Cliente | Verificar embarques, estornos ou ajustes de CUM na Eaton |
 | **CUM Cliente em branco** | **Não há schedule** (linha Customer CUM) para aquele Ship To/PO nos dados do BI. Exemplos: Ship To desativado (78766), PO que o cliente não usa mais (84000), schedule sem linha cumulativa, schedule antigo fora do histórico do Dataflow |
 | CUM Cliente = 0 | O cliente mandou o acumulado zerado no último schedule daquele Ship To/PO (reset, Ship To novo ou inativo) |
-| Valores diferentes do Oracle | Verificar a hora do **último refresh do Dataflow**. Se a CUM key ou o schedule mudou depois, a diferença é esperada |
+| Valores diferentes do Oracle | Verificar a hora do **último refresh do Dataflow** (seção 3.3). Se a CUM key ou o schedule mudou depois, a diferença é esperada |
+| Delta ≠ 0 | Se o **Status Delta** for *Atenção*, o CUM Eaton mudou depois da planilha de trânsito (embarque do dia). Se for *OK*, investigar: recebimento não lançado, PO diferente ou trânsito de outro Ship To |
+| Delta e Trânsito em branco | Cliente + TP Location não estão no `DePara`, ou falta CUM Cliente ou CUM Eaton |
 
 ---
 
@@ -257,6 +351,20 @@ As CUM keys de **todos** os Ship Tos da conta apareciam embaixo do TP do header,
 | 6 | Nomes das medidas invertidos | A medida do schedule se chamava "CUM Eaton" | Renomeadas: schedule = **CUM Cliente**, CUM keys = **CUM Eaton** |
 | 7 | Ship To não aparecia igual ao Oracle | Faltava a tabela de uso do site | Incluída `HZ_CUST_SITE_USES_ALL` (coluna Ship To) |
 
+### Evolução posterior (22/10 a 16/11/2026)
+
+| Data | Mudança |
+|---|---|
+| 22/10 | Tabelas `DePara` e `Transito` (SharePoint) e medidas `Trânsito` e `Delta` |
+| 27/10 | Datas de controle (`Data CUM Eaton`, `Data Planilha`) e `Status Delta`; fuso +1h |
+| 16/11 | Fluxo e-mail → SharePoint → atualização; `Data Arquivo` (hora no nome do arquivo); `PN Cliente` do trânsito renomeado; `Schedule Ref`, `Reference` e a página *Trânsito sem Acumulado*; export do Service como versão de trabalho |
+
+### Ocorrências registradas
+
+- **CUM Cliente 10× maior (22/10 a ~03/11):** a linha CUMULATIVE dos schedules da John Deere (TPs 07076, 03131 e 88858) chegou multiplicada por 10, por falha no MAP do EDI (`ETN_AUTO_BRA_SJC_JDA_BR_001_09_IB`) após a *Mobility migration*. Corrigido na origem; o report não foi alterado.
+- **Engine Works ausente no Trânsito (16/11):** o arquivo `161126_0645.xlsx` ganhou uma nova versão com dados diferentes depois de ser salvo. O modelo ficou com a versão anterior até a atualização seguinte.
+- **CUM Cliente vazio no TP 78766:** mantida a decisão de 16/10 (cada Ship To tem seu acumulado). Pendente confirmar com o usuário se ele quer o último schedule recebido pelo próprio Ship To, mesmo antigo.
+
 ---
 
 ## 10. Roteiro de validação com o Oracle
@@ -283,3 +391,8 @@ Sugestão de amostra: vários Ship Tos na mesma conta (John Deere), vários POs 
 5. **Várias CUM keys para o mesmo Ship To/item/PO** (ex.: CUM By Date com várias datas de início, ou mais de uma Ship From Org): a CUM Eaton usa o `MAX`, ou seja, o **maior** valor, que pode não ser o da CUM key vigente. Nesses clientes, inclua `CUM_START_DATE` / `SHIP_FROM_ORG_ID` no visual ou ajuste a medida.
 6. **CUM keys inativas:** a medida não filtra `INACTIVE_FLAG`. Hoje não foram encontradas inativas nos casos testados.
 7. **Atualização:** o BI reflete o último refresh do Dataflow, não o Oracle em tempo real.
+8. **CUM Eaton atrasado em relação ao Trânsito:** `RLM_CUST_ITEM_CUM_KEYS_ALL` está no RLM_MST (meia-noite). A correção proposta é mover a entidade para o RLM_TXN (ou outro dataflow de 6h), trocando `dataflowId` e `entity` na consulta. Pendente de decisão e teste. Enquanto isso, o Delta do dia é indicativo e o Status Delta aponta os casos de risco.
+9. **Atualização do dataset inteiro:** o gatilho do Power Automate atualiza todo o dataset, não só `Transito`. Em Pro são 8 atualizações por dia (agendadas + API); em Premium/PPU/Fabric, 48.
+10. **Arquivo do dia inexistente:** se o arquivo do dia não chegou, o modelo usa o mais recente disponível. Conferir o cartão `Data Arquivo Card`.
+11. **Fuso:** o ajuste de +1h entre a planilha (Central) e o Oracle (Eastern) não foi validado com embarque real.
+12. **Medidas de teste no modelo:** `CUM Eaton OLD`, `CUM Cliente OLD`, `CUM Cliente Teste` e `Dif CUM Eaton` ainda existem e não são usadas em visual.
